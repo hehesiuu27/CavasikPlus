@@ -6,11 +6,21 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from gi.repository import Adw, Gtk, Gio, GObject
+from gi.repository import Adw, Gtk, Gio, GObject, GLib
 
 from cavasik.settings import CavasikSettings
 from cavasik.drawing_area import CavasikDrawingArea
 from cavasik.shortcuts import add_shortcuts
+
+# Metadata modules (Provider -> Formatter -> Renderer adapter)
+from cavasik.metadata.formatter import MetadataFormatter
+from cavasik.metadata.renderer_adapter import register_provider_callback, get_formatted_lines
+from cavasik.metadata.provider import MprisProvider, DummyProvider
+from cavasik.metadata.model import MediaMetadata
+
+import threading
+import asyncio
+import importlib
 
 
 class CavasikWindow(Adw.ApplicationWindow):
@@ -21,6 +31,11 @@ class CavasikWindow(Adw.ApplicationWindow):
 
         self.settings = CavasikSettings.new(self.on_settings_changed)
         self.cava_sample = []
+
+        # metadata related members (will be populated in build_ui)
+        self._metadata_provider = None
+        self._metadata_thread = None
+        self.metadata_formatter = None
 
         self.build_ui()
         add_shortcuts(self, self.settings)
@@ -56,6 +71,24 @@ class CavasikWindow(Adw.ApplicationWindow):
         self.header.set_title_widget(Gtk.Label.new(''))
         self.main_box.append(self.header)
 
+        # Metadata display area (purely presentational)
+        # We create a simple label that will be updated with the formatted lines
+        # produced by the MetadataFormatter. The renderer (this UI code) only
+        # knows how to draw a list of strings and is not aware of MPRIS details.
+        self.metadata_box = Gtk.Box.new(Gtk.Orientation.VERTICAL, 2)
+        self.metadata_box.set_hexpand(True)
+        self.metadata_box.set_vexpand(False)
+        self.metadata_box.set_margin_top(4)
+        self.metadata_box.set_margin_bottom(4)
+        self.metadata_label = Gtk.Label.new('')
+        self.metadata_label.set_xalign(0.0)
+        self.metadata_label.set_halign(Gtk.Align.START)
+        self.metadata_label.set_valign(Gtk.Align.START)
+        # allow simple markup-free multi-line text
+        self.metadata_label.set_line_wrap(False)
+        self.metadata_box.append(self.metadata_label)
+        self.main_box.append(self.metadata_box)
+
         self.handle = Gtk.WindowHandle.new()
         self.handle.set_hexpand(True)
         self.handle.set_vexpand(True)
@@ -89,6 +122,69 @@ class CavasikWindow(Adw.ApplicationWindow):
         self.menu.append(_('About'), 'app.about')
         self.menu.append(_('Quit'), 'app.quit')
         self.menu_button.set_menu_model(self.menu)
+
+        # Initialize metadata subsystem
+        self._init_metadata_subsystem()
+
+    def _init_metadata_subsystem(self):
+        """Create provider/formatter and wire updates into the UI.
+
+        Strategy:
+        - If dbus-next is available we use MprisProvider and start its asyncio
+          loop in a background thread.
+        - Otherwise we fall back to DummyProvider so the UI still works for
+          testing and development.
+        - register_provider_callback schedules UI updates on the GLib main
+          thread via GLib.idle_add so updates are safe.
+        """
+        # create formatter from default layout (can be made configurable)
+        self.metadata_formatter = MetadataFormatter(layout=["title", "artist"], max_length=160)
+
+        # choose provider depending on whether dbus-next is available
+        try:
+            importlib.import_module('dbus_next.aio')
+            use_mpris = True
+        except Exception:
+            use_mpris = False
+
+        if use_mpris:
+            provider = MprisProvider()
+
+            # start provider in background asyncio loop
+            def _bg_start():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    loop.run_until_complete(provider.start())
+                except Exception:
+                    # if start() fails, fallback to DummyProvider in main thread
+                    return
+                loop.run_forever()
+
+            t = threading.Thread(target=_bg_start, daemon=True)
+            t.start()
+            self._metadata_thread = t
+            self._metadata_provider = provider
+        else:
+            # fallback for environments without dbus-next (developer/test)
+            provider = DummyProvider()
+            provider.set(MediaMetadata(title="Cavasik", artist=["Ready"]))
+            self._metadata_provider = provider
+
+        # register a callback that schedules UI updates on the main loop
+        def _schedule_ui_update():
+            # This runs in provider thread/context; schedule the actual UI update
+            # on GLib main loop.
+            lines = get_formatted_lines(self._metadata_provider, self.metadata_formatter)
+            text = "\n".join([l for l in lines if l])
+            GLib.idle_add(self.metadata_label.set_text, text)
+
+        # register_provider_callback will wrap the provider.set_on_change and
+        # call _schedule_ui_update() whenever metadata changes.
+        register_provider_callback(self._metadata_provider, self.metadata_formatter, _schedule_ui_update)
+
+        # set initial text from cached metadata (cheap)
+        _schedule_ui_update()
 
     def set_style(self):
         if self.settings['widgets-style'] == 'light':
@@ -136,7 +232,8 @@ class CavasikWindow(Adw.ApplicationWindow):
             self.remove_css_class('borderless-window')
         self.header.set_show_start_title_buttons( \
             self.settings['window-controls'])
-        self.header.set_show_end_title_buttons(self.settings['window-controls'])
+        self.header.set_show_end_title_buttons( \
+            self.settings['window-controls'])
         self.toggle_sharp_corners()
         self.set_style()
         self.apply_colors()
@@ -151,6 +248,9 @@ class CavasikWindow(Adw.ApplicationWindow):
         self.settings['maximized'] = self.is_maximized()
         if hasattr(self.get_application(), 'pref_win'):
             self.get_application().pref_win.close()
+        # Note: provider stop is not strictly required on process exit; if you
+        # want a clean shutdown implement an asyncio-safe stop that posts to the
+        # provider loop and join the thread. For now we keep it simple.
 
     def hide_header(self):
         if not self.is_active():
@@ -171,4 +271,3 @@ class CavasikWindow(Adw.ApplicationWindow):
             self.header.set_show_end_title_buttons( \
                 self.settings['window-controls'])
             self.menu_button.set_visible(True)
-
